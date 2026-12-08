@@ -4,18 +4,18 @@
     "name": "Master Question Bank (All Questions)",
     "category": "All",
     "file": "data/master.pak",
-    "questions": 7810,
-    "size_kb": 32425.71,
-    "updated_at": "2026-11-21"
+    "questions": 8208,
+    "size_kb": 34537.84,
+    "updated_at": "2026-12-08"
   },
   {
     "id": "2026",
     "name": "সাধারণ জ্ঞান",
     "category": "সাধারণ জ্ঞান",
     "file": "data/2026/2026.pak",
-    "questions": 3230,
-    "size_kb": 13610.67,
-    "updated_at": "2026-11-21"
+    "questions": 3592,
+    "size_kb": 15485.11,
+    "updated_at": "2026-12-08"
   },
   {
     "id": "2025",
@@ -24,16 +24,16 @@
     "file": "data/2025/2025.pak",
     "questions": 3421,
     "size_kb": 13471.65,
-    "updated_at": "2026-11-21"
+    "updated_at": "2026-12-08"
   },
   {
     "id": "ai",
     "name": "AI",
     "category": "AI",
     "file": "data/ai/ai.pak",
-    "questions": 1057,
-    "size_kb": 4963.07,
-    "updated_at": "2026-11-21"
+    "questions": 1093,
+    "size_kb": 5200.75,
+    "updated_at": "2026-12-08"
   },
   {
     "id": "books",
@@ -42,6 +42,6 @@
     "file": "data/books/books.pak",
     "questions": 102,
     "size_kb": 378.04,
-    "updated_at": "2026-11-21"
+    "updated_at": "2026-12-08"
   }
 ]
