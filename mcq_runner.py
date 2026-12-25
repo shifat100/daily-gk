@@ -1,7 +1,9 @@
 import os
 import re
 import io
+import time
 import json
+import zipfile
 import base64
 import requests
 import datetime
@@ -18,10 +20,12 @@ APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FB_PAGE_URL = os.getenv("FB_PAGE_URL")
 
-# আপনার চিহ্নিত সেই লেটেস্ট মাস্টার মডেল
-MODEL_NAME = "gemini-flash-latest"
+CANDIDATE_MODELS = ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash"]
 
 TRACKER_FILE = "tracker.json"
+ARCHIVE_DIR = "scraped_archives"
+os.makedirs(ARCHIVE_DIR, exist_ok=True)
+
 MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", 
                "jul", "aug", "sep", "oct", "nov", "dec"]
 
@@ -137,10 +141,31 @@ def download_and_prepare_image(url):
                 }
             }
     except Exception as e:
-        print(f"    ⚠️ ছবি লোড ত্রুটি: {e}")
+        print(f"    ⚠️ ছবি লোড সমস্যা: {e}")
     return None
 
-def fetch_all_recent_posts(earliest_date):
+def save_scraped_posts_to_zip(scraped_items, year, month_name):
+    """স্ক্র্যাপকৃত সমস্ত র' পোস্টের ডেটা একটি জিপ ফাইলে সংরক্ষণ করা"""
+    zip_path = os.path.join(ARCHIVE_DIR, f"scraped_posts_{year}_{month_name}.zip")
+    json_filename = f"raw_posts_{year}_{month_name}.json"
+    
+    # সিরিয়ালাইজ যোগ্য আকারে তৈরি
+    clean_data = []
+    for item in scraped_items:
+        clean_data.append({
+            "text": item.get("text") or item.get("postText") or "",
+            "date": str(item.get("date", "")),
+            "images": item.get("images", [])
+        })
+        
+    json_str = json.dumps(clean_data, ensure_ascii=False, indent=2)
+    
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        zipf.writestr(json_filename, json_str)
+        
+    print(f"📦 স্ক্র্যাপকৃত পোস্টের ZIP ফাইল সফলভাবে প্রস্তুত: {zip_path}")
+
+def fetch_all_recent_posts(earliest_date, year, month_name):
     print(f"\n🔍 পেজ স্ক্র্যাপ শুরু: {FB_PAGE_URL}")
     print(f"📅 ন্যূনতম তারিখ: {earliest_date}")
     
@@ -189,7 +214,50 @@ def fetch_all_recent_posts(earliest_date):
         if post_date and (text or valid_images):
             posts_data.append({"date": post_date, "text": text, "images": valid_images})
 
+    # র' পোস্টের ডেটা জিপ ফাইলে সেভ করা
+    if posts_data:
+        save_scraped_posts_to_zip(posts_data, year, month_name)
+
     return posts_data
+
+def call_gemini_patiently(parts):
+    """
+    ধৈর্যশীল ও নাছোড়বান্দা রিট্রাই: ৫০৩ আসলে ১০ থেকে ৫০ সেকেন্ড পর্যন্ত অপেক্ষা করবে
+    এবং ৩টি মডেল মিলিয়ে ১৫ বার চেষ্টা করবে যতক্ষণ না সম্পন্ন হয়।
+    """
+    for model_name in CANDIDATE_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        
+        # প্রতিটি মডেলের জন্য ৫ বার পর্যন্ত রিট্রাই
+        for attempt in range(1, 6):
+            try:
+                response = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=90)
+                
+                # যদি ৫০৩ (High Demand) বা ৪২৯ (Rate Limit) আসে
+                if response.status_code in [503, 429]:
+                    wait_sec = attempt * 10  # ১০, ২০, ৩০, ৪০, ৫০ সেকেন্ড
+                    print(f"    ⏳ সার্ভার ব্যস্ত (Error {response.status_code})। {wait_sec} সেকেন্ড বিশ্রাম নিয়ে পুনরায় চেষ্টা করা হচ্ছে ({model_name})...")
+                    time.sleep(wait_sec)
+                    continue
+
+                if response.status_code == 200:
+                    res_data = response.json()
+                    if "candidates" in res_data and res_data["candidates"]:
+                        cand = res_data["candidates"][0]
+                        if "content" in cand and "parts" in cand["content"]:
+                            return cand["content"]["parts"][0].get("text", "")
+                    return ""
+                else:
+                    print(f"    ⚠️ Model {model_name} Error [{response.status_code}]")
+                    break # পরবর্তী মডেলে সুইচ করা
+            except requests.exceptions.Timeout:
+                print(f"    ⏳ টাইমআউট! ১৫ সেকেন্ড অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...")
+                time.sleep(15)
+            except Exception as e:
+                print(f"    ❌ রিকোয়েস্ট সমস্যা: {e}")
+                time.sleep(5)
+                
+    return ""
 
 def process_single_batch(batch_posts, existing_questions):
     prompt_text = f"""
@@ -215,7 +283,6 @@ option1|option2|option3|option4|correctIndex|describe
 পূর্বে উপস্থিত প্রশ্ন (এগুলো বাদ দেবে):
 {', '.join(list(existing_questions)[-30:]) if existing_questions else 'কোনো পূর্ববর্তী প্রশ্ন নেই'}
 """
-
     parts = [{"text": prompt_text}]
 
     for idx, p in enumerate(batch_posts):
@@ -225,33 +292,18 @@ option1|option2|option3|option4|correctIndex|describe
             if img_part:
                 parts.append(img_part)
 
-    # gemini-flash-latest এর সরাসরি কল
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent?key={GEMINI_API_KEY}"
-    try:
-        response = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=45)
-        res_data = response.json()
-        
-        if response.status_code != 200:
-            print(f"    ❌ Gemini Error [{response.status_code}]: {res_data.get('error', {}).get('message', res_data)}")
-            return ""
-            
-        if "candidates" in res_data and res_data["candidates"]:
-            cand = res_data["candidates"][0]
-            if "content" in cand and "parts" in cand["content"]:
-                return cand["content"]["parts"][0].get("text", "")
-    except Exception as e:
-        print(f"    ❌ Gemini রিকোয়েস্টে ত্রুটি: {e}")
-        
-    return ""
+    return call_gemini_patiently(parts)
 
 def process_with_gemini(posts, existing_questions):
-    batch_size = 4
+    batch_size = 3  # আরও ছোট ও হালকা ব্যাচ যাতে সহজে ৫০৩ না আসে
     all_results = []
     total_posts = len(posts)
     total_batches = (total_posts + batch_size - 1) // batch_size
+    failed_batches = []
     
-    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি ব্যাচে ভাগ করে Gemini Flash-এ পাঠানো হচ্ছে...")
+    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি ব্যাচে ভাগ করে Gemini-তে পাঠানো হচ্ছে...")
     
+    # প্রথম পর্ব: সব ব্যাচ চালানো
     for i in range(0, total_posts, batch_size):
         batch = posts[i:i + batch_size]
         batch_num = (i // batch_size) + 1
@@ -259,6 +311,22 @@ def process_with_gemini(posts, existing_questions):
         res = process_single_batch(batch, existing_questions)
         if res:
             all_results.append(res)
+        else:
+            failed_batches.append(batch)
+            
+        # প্রতি ব্যাচের মাঝে ৬ সেকেন্ডের বড় বিরতি
+        time.sleep(6)
+        
+    # দ্বিতীয় পর্ব: যদি কোনো ব্যাচ ফেইল করে থাকে, ৩০ সেকেন্ড বিশ্রাম নিয়ে সেগুলোকে উদ্ধার করা
+    if failed_batches:
+        print(f"\n🔄 কিছু ব্যাচ মিস হয়েছিল। ৩০ সেকেন্ড বিশ্রাম নিয়ে আবার চেষ্টা করা হচ্ছে ({len(failed_batches)}টি ব্যাচ)...")
+        time.sleep(30)
+        for idx, f_batch in enumerate(failed_batches):
+            print(f"  🔁 রিকভারি ব্যাচ {idx+1}/{len(failed_batches)} চালানো হচ্ছে...")
+            res = process_single_batch(f_batch, existing_questions)
+            if res:
+                all_results.append(res)
+            time.sleep(6)
             
     return "\n".join(all_results)
 
@@ -304,9 +372,8 @@ if __name__ == "__main__":
         print("ফেচ করার মতো কোনো পেন্ডিং স্লট নেই।")
         exit(0)
         
-    print(f"🚀 ব্যবহৃত হচ্ছে স্বয়ংক্রিয় লেটেস্ট মডেল: {MODEL_NAME}")
     earliest_date = min(s["start"] for s in due_slots)
-    all_scraped_posts = fetch_all_recent_posts(earliest_date)
+    all_scraped_posts = fetch_all_recent_posts(earliest_date, year, month_name)
     
     for slot in due_slots:
         print(f"\n==========================================")
