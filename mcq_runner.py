@@ -6,15 +6,22 @@ import base64
 import requests
 import datetime
 import calendar
-from PIL import Image
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 from apify_client import ApifyClient
 
 APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FB_PAGE_URL = os.getenv("FB_PAGE_URL")
 
+# আপনার চিহ্নিত সেই লেটেস্ট মাস্টার মডেল
+MODEL_NAME = "gemini-flash-latest"
+
 TRACKER_FILE = "tracker.json"
-# ছোট হাতের অক্ষরের মাসের নাম (যেমন: dec.mcq, jan.mcq)
 MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", 
                "jul", "aug", "sep", "oct", "nov", "dec"]
 
@@ -23,7 +30,6 @@ MONTHS_MAP = {
     'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
 }
 
-# বই বিক্রি ও পিওর বিজ্ঞাপনী পোস্ট বাদ দেওয়ার ফিল্টার
 PROMO_KEYWORDS = [
     "অর্ডার করুন", "বইটি অর্ডার", "অর্ডার করতে", "কুরিয়ার", "কুরিয়ার", 
     "ডেলিভারি চার্জ", "ক্যাশ অন ডেলিভারি", "বইটির মূল্য", "হোয়াটসঅ্যাপ", 
@@ -62,12 +68,10 @@ def get_due_slots():
     return due, tracker, year, month_name
 
 def extract_post_date(item, current_year):
-    """Apify বা ফেসবুকের যেকোনো ফরম্যাট থেকে সঠিক তারিখ উদ্ধার করা"""
     for key in ["time", "timeText", "date", "createdAt", "timestamp", "publishedAt"]:
         val = item.get(key)
         if not val:
             continue
-        # ইন্টিজার বা ফ্লোট টাইমস্ট্যাম্প
         if isinstance(val, (int, float)):
             try:
                 ts = val / 1000 if val > 1e11 else val
@@ -76,7 +80,6 @@ def extract_post_date(item, current_year):
                 pass
 
         val_str = str(val).strip()
-        # স্ট্রিং টাইমস্ট্যাম্প
         if val_str.isdigit():
             try:
                 ts = float(val_str)
@@ -85,7 +88,6 @@ def extract_post_date(item, current_year):
             except Exception:
                 pass
 
-        # YYYY-MM-DD ফরম্যাট
         m = re.search(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})', val_str)
         if m:
             try:
@@ -93,7 +95,6 @@ def extract_post_date(item, current_year):
             except Exception:
                 pass
 
-        # ফেসবুক টেক্সট ফরম্যাট (যেমন: "December 12", "12 Dec", "Dec 12, 2026")
         m_txt = re.search(r'([A-Za-z]+)\s+(\d{1,2})(?:[,\s]+(\d{4}))?', val_str)
         if m_txt:
             mon_str = m_txt.group(1)[:3].lower()
@@ -108,15 +109,11 @@ def extract_post_date(item, current_year):
     return None
 
 def download_and_prepare_image(url):
-    """
-    ছবির আসল কোয়ালিটি ১০০% অক্ষুণ্ণ রেখে Base64 করা যাতে বাংলা যুক্তবর্ণ স্পষ্ট থাকে
-    """
     try:
         resp = requests.get(url, timeout=12)
         if resp.status_code == 200:
             content = resp.content
-            # ছবি ১.৫ MB এর নিচে হলে কোনো প্রসেসিং ছাড়াই ১০০% অরিজিনাল পাঠানো হবে
-            if len(content) < 1.5 * 1024 * 1024:
+            if len(content) < 1.5 * 1024 * 1024 or Image is None:
                 return {
                     "inline_data": {
                         "mime_type": "image/jpeg",
@@ -124,7 +121,6 @@ def download_and_prepare_image(url):
                     }
                 }
             
-            # অস্বাভাবিক বড় ছবি হলে Full HD (1200px) ও ৯০% ক্রিস্টাল ক্লিয়ার কোয়ালিটিতে রাখা হবে
             img = Image.open(io.BytesIO(content))
             if img.mode != 'RGB':
                 img = img.convert('RGB')
@@ -141,7 +137,7 @@ def download_and_prepare_image(url):
                 }
             }
     except Exception as e:
-        print(f"    ⚠️ ছবি লোড করতে সমস্যা: {e}")
+        print(f"    ⚠️ ছবি লোড ত্রুটি: {e}")
     return None
 
 def fetch_all_recent_posts(earliest_date):
@@ -151,14 +147,14 @@ def fetch_all_recent_posts(earliest_date):
     client = ApifyClient(APIFY_TOKEN)
     run_input = {
         "startUrls": [{"url": FB_PAGE_URL}],
-        "resultsLimit": 180, # ১৮০টি পোস্ট ৮ ডিসেম্বর পর্যন্ত কাভার করার জন্য সম্পূর্ণ নিখুঁত
+        "resultsLimit": 180,
         "onlyPostsNewerThan": str(earliest_date)
     }
     
     try:
         run = client.actor("apify/facebook-posts-scraper").call(run_input=run_input)
     except Exception as e:
-        print(f"❌ Apify রান করতে সমস্যা: {e}")
+        print(f"❌ Apify সমস্যা: {e}")
         return []
 
     posts_data = []
@@ -168,7 +164,6 @@ def fetch_all_recent_posts(earliest_date):
     current_year = datetime.date.today().year
 
     for item in scraped_items:
-        # ১. ভিডিও পোস্ট শতভাগ বাদ
         if item.get("video") or item.get("postType") == "video":
             continue
         media = item.get("media", [])
@@ -177,14 +172,12 @@ def fetch_all_recent_posts(earliest_date):
 
         text = item.get("text") or item.get("postText") or item.get("caption") or ""
         
-        # ২. পিওর বই বিক্রির পোস্ট হলে কোড লেভেলেই বাদ
         is_promo = any(kw in text for kw in PROMO_KEYWORDS)
         if is_promo and len(text.strip()) < 100 and not item.get("images"):
             continue
 
         post_date = extract_post_date(item, current_year)
         
-        # ছবি সংগ্রহ
         images = []
         if isinstance(item.get("images"), list):
             images.extend([img if isinstance(img, str) else img.get("url", "") for img in item["images"]])
@@ -227,13 +220,13 @@ option1|option2|option3|option4|correctIndex|describe
 
     for idx, p in enumerate(batch_posts):
         parts.append({"text": f"\n\n--- [পোস্ট {idx+1}] ---\nক্যাপশন: {p['text']}"})
-        # প্রতি পোস্ট থেকে সর্বোচ্চ ২টি আসল কোয়ালিটির ছবি পাঠানো হচ্ছে
         for img_url in p["images"][:2]:
             img_part = download_and_prepare_image(img_url)
             if img_part:
                 parts.append(img_part)
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
+    # gemini-flash-latest এর সরাসরি কল
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent?key={GEMINI_API_KEY}"
     try:
         response = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=45)
         res_data = response.json()
@@ -252,12 +245,12 @@ option1|option2|option3|option4|correctIndex|describe
     return ""
 
 def process_with_gemini(posts, existing_questions):
-    batch_size = 4  # ৪টি করে পোস্ট পাঠানোতে পেলোড সাইজ থাকে নিরাপদ সীমার ভেতর
+    batch_size = 4
     all_results = []
     total_posts = len(posts)
     total_batches = (total_posts + batch_size - 1) // batch_size
     
-    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি ব্যাচে ভাগ করে Gemini Vision-এ পাঠানো হচ্ছে...")
+    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি ব্যাচে ভাগ করে Gemini Flash-এ পাঠানো হচ্ছে...")
     
     for i in range(0, total_posts, batch_size):
         batch = posts[i:i + batch_size]
@@ -286,7 +279,6 @@ def append_mcqs_to_file(year, month_name, mcq_text):
             existing_content = f.read().strip()
             
     with open(file_path, "a", encoding="utf-8") as f:
-        # আগের কনটেন্ট থাকলে ফাঁকা লাইন ছাড়া সরাসরি পরের লাইন থেকে অ্যাপেন্ড হবে
         if existing_content:
             f.write("\n")
         f.write("\n".join(clean_lines) + "\n")
@@ -312,6 +304,7 @@ if __name__ == "__main__":
         print("ফেচ করার মতো কোনো পেন্ডিং স্লট নেই।")
         exit(0)
         
+    print(f"🚀 ব্যবহৃত হচ্ছে স্বয়ংক্রিয় লেটেস্ট মডেল: {MODEL_NAME}")
     earliest_date = min(s["start"] for s in due_slots)
     all_scraped_posts = fetch_all_recent_posts(earliest_date)
     
@@ -328,7 +321,6 @@ if __name__ == "__main__":
             mcq_content = process_with_gemini(matching_posts, existing_questions)
             success = append_mcqs_to_file(year, month_name, mcq_content)
             
-            # শুধুমাত্র ফাইলে সফলভাবে লেখা হলে তবেই ট্র্যাকার আপডেট হবে
             if success:
                 tracker[slot["id"]] = datetime.datetime.now().isoformat()
                 save_tracker(tracker)
