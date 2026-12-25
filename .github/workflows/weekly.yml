@@ -31,7 +31,7 @@ jobs:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FB_PAGE_URL: "https://www.facebook.com/MrXPage" # <-- এখানে আপনার পেজের লিংক দিন
-        run: python main.py
+        run: python mcq_runner.py
 
       - name: Commit and Push Changes
         run: |
