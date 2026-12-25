@@ -5,14 +5,15 @@ on:
     # বাংলাদেশ সময় রাত ১২:০৫ মিনিটে (UTC 18:05)
     # প্রতি মাসের ১, ৮, ১৬ এবং ২২ তারিখে স্বয়ংক্রিয়ভাবে চলবে
     - cron: '5 18 1,8,16,22 * *'
-  workflow_dispatch: # Actions ট্যাব থেকে যেকোনো সময় ম্যানুয়ালি রান করার অপশন
+  workflow_dispatch:
 
 permissions:
-  contents: write # গিটহাবে অটোমেটিক ফাইল পুশ করার অনুমতি
+  contents: write
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    timeout-minutes: 60 # পর্যাপ্ত ১ ঘণ্টা সময় বরাদ্দ রাখা হলো
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -33,10 +34,18 @@ jobs:
           FB_PAGE_URL: "https://www.facebook.com/mihirsgk"
         run: python mcq_runner.py
 
+      - name: Upload Scraped Posts ZIP Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scraped-posts-zip
+          path: scraped_archives/*.zip
+          retention-days: 14
+
       - name: Commit and Push Changes
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add .
-          git commit -m "Auto-update MCQ database: $(date +'%Y-%m-%d')" || echo "No changes to commit"
+          git commit -m "Auto-update MCQ & Scraped Posts: $(date +'%Y-%m-%d')" || echo "No changes to commit"
           git push
