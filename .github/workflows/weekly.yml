@@ -1,31 +1,42 @@
-name: Weekly Facebook MCQ Automation
+name: Scheduled Facebook MCQ Generator
 
 on:
   schedule:
-    # প্রতি শুক্রবার বাংলাদেশ সময় রাত ১২টায় চলবে (UTC 18:00)
-    - cron: '0 18 * * 5'
-  workflow_dispatch: # চাইলে আপনি GitHub থেকে বাটনে চাপ দিয়ে ম্যানুয়ালিও টেস্ট করতে পারবেন
+    # বাংলাদেশ সময় রাত ১২:০৫ মিনিটে (UTC 18:05)
+    # প্রতি মাসের ১, ৮, ১৬ এবং ২২ তারিখে চলবে
+    - cron: '5 18 1,8,16,22 * *'
+  workflow_dispatch: # Actions ট্যাব থেকে যেকোনো সময় ম্যানুয়ালি ক্লিক করে চালানোর জন্য
+
+permissions:
+  contents: write # অটোমেটিক গিটে পুশ করার জন্য
 
 jobs:
-  run-automation:
+  build-and-push:
     runs-on: ubuntu-latest
     steps:
-      - name: কোড চেকআউট করা
-        uses: actions/checkout@v3
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - name: পাইথন সেটআপ
-        uses: actions/setup-python@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: প্যাকেজ ইন্সটল করা
-        run: pip install -r requirements.txt
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
 
-      - name: স্ক্রিপ্ট রান করা
+      - name: Run Script
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          FB_PAGE_URL: "https://www.facebook.com/MrXPage" # পেজের লিংক দিন
+          FB_PAGE_URL: "https://www.facebook.com/MrXPage" # <-- এখানে আপনার পেজের লিংক দিন
         run: python main.py
+
+      - name: Commit and Push Changes
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add tracker.json */*.mcq
+          git commit -m "Auto-update MCQ database: $(date +'%Y-%m-%d')" || echo "No changes to commit"
+          git push
