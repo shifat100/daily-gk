@@ -1,19 +1,30 @@
 import os
+import re
 import json
+import base64
 import requests
 import datetime
 import calendar
 from apify_client import ApifyClient
 
-# এনভায়রনমেন্ট ভ্যারিয়েবল থেকে Keys সংগ্রহ
 APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FB_PAGE_URL = os.getenv("FB_PAGE_URL")
 
 TRACKER_FILE = "tracker.json"
-# ছোট হাতের অক্ষরের মাসের নাম (যেমন: dec.mcq, jan.mcq)
 MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", 
                "jul", "aug", "sep", "oct", "nov", "dec"]
+
+MONTHS_MAP = {
+    'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
+}
+
+PROMO_KEYWORDS = [
+    "অর্ডার করুন", "বইটি অর্ডার", "অর্ডার করতে", "কুরিয়ার", "কুরিয়ার", 
+    "ডেলিভারি চার্জ", "ক্যাশ অন ডেলিভারি", "বইটির মূল্য", "হোয়াটসঅ্যাপ", 
+    "whatsapp", "বইটি সংগ্রহ করুন", "বইটি কিনতে", "ইনবক্সে মেসেজ দিন"
+]
 
 def load_tracker():
     if os.path.exists(TRACKER_FILE):
@@ -29,7 +40,6 @@ def save_tracker(tracker):
         json.dump(tracker, f, indent=2)
 
 def get_due_slots():
-    """যে স্লটগুলোর সময় পার হয়ে গেছে কিন্তু এখনো ফাইলে যুক্ত হয়নি তা বের করা"""
     today = datetime.date.today()
     year = today.year
     month = today.month
@@ -47,94 +57,158 @@ def get_due_slots():
     due = [s for s in slots if today > s["end"] and s["id"] not in tracker]
     return due, tracker, year, month_name
 
-def extract_post_date(item):
-    """Apify-এর বিভিন্ন টাইমস্ট্যাম্প ফরম্যাট থেকে সঠিক তারিখ পার্স করা"""
-    for key in ["time", "date", "createdAt", "timestamp", "publishedAt"]:
+def extract_post_date(item, current_year):
+    for key in ["time", "timeText", "date", "createdAt", "timestamp", "publishedAt"]:
         val = item.get(key)
         if not val:
             continue
         if isinstance(val, (int, float)):
-            return datetime.datetime.fromtimestamp(val, tz=datetime.timezone.utc).date()
-        if isinstance(val, str):
             try:
-                return datetime.datetime.fromisoformat(val.replace("Z", "+00:00")).date()
+                ts = val / 1000 if val > 1e11 else val
+                return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).date()
             except Exception:
                 pass
-            for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+
+        val_str = str(val).strip()
+        if val_str.isdigit():
+            try:
+                ts = float(val_str)
+                ts = ts / 1000 if ts > 1e11 else ts
+                return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).date()
+            except Exception:
+                pass
+
+        m = re.search(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})', val_str)
+        if m:
+            try:
+                return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except Exception:
+                pass
+
+        m_txt = re.search(r'([A-Za-z]+)\s+(\d{1,2})(?:[,\s]+(\d{4}))?', val_str)
+        if m_txt:
+            mon_str = m_txt.group(1)[:3].lower()
+            if mon_str in MONTHS_MAP:
+                mon = MONTHS_MAP[mon_str]
+                day = int(m_txt.group(2))
+                yr = int(m_txt.group(3)) if m_txt.group(3) else current_year
                 try:
-                    return datetime.datetime.strptime(val[:19], fmt).date()
+                    return datetime.date(yr, mon, day)
                 except Exception:
                     pass
     return None
 
-def fetch_facebook_posts(start_dt, end_dt):
+def download_image_as_base64(url):
+    try:
+        resp = requests.get(url, timeout=12)
+        if resp.status_code == 200:
+            mime = resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
+            if "image" not in mime:
+                mime = "image/jpeg"
+            return {
+                "inline_data": {
+                    "mime_type": mime,
+                    "data": base64.b64encode(resp.content).decode("utf-8")
+                }
+            }
+    except Exception:
+        pass
+    return None
+
+def fetch_all_recent_posts(earliest_date):
     print(f"\n🔍 পেজ স্ক্র্যাপ করা হচ্ছে: {FB_PAGE_URL}")
-    print(f"📅 তারিখ ফিল্টার: {start_dt} থেকে {end_dt}")
+    print(f"📅 ন্যূনতম তারিখ থেকে আনা হচ্ছে: {earliest_date}")
     
     client = ApifyClient(APIFY_TOKEN)
     run_input = {
         "startUrls": [{"url": FB_PAGE_URL}],
-        "resultsLimit": 50,
+        "resultsLimit": 100,
+        "onlyPostsNewerThan": str(earliest_date)
     }
     
     try:
         run = client.actor("apify/facebook-posts-scraper").call(run_input=run_input)
     except Exception as e:
-        print(f"❌ Apify রান করতে সমস্যা হয়েছে: {e}")
+        print(f"❌ Apify সমস্যা: {e}")
         return []
 
     posts_data = []
-    scraped_count = 0
+    scraped_items = list(client.dataset(run["defaultDatasetId"]).iterate_items())
+    print(f"📊 মোট স্ক্র্যাপকৃত পোস্ট: {len(scraped_items)} টি")
     
-    for item in client.dataset(run["defaultDatasetId"]).iterate_items():
-        scraped_count += 1
-        post_date = extract_post_date(item)
-        
-        # টেক্সট ফিল্ড যাচাই
+    current_year = datetime.date.today().year
+
+    for idx, item in enumerate(scraped_items[:3]):
+        p_date = extract_post_date(item, current_year)
+        raw_time = item.get("time") or item.get("timeText") or item.get("date")
+        print(f"  👉 [Debug Post {idx+1}] Raw Date: '{raw_time}' -> Parsed: {p_date}")
+
+    for item in scraped_items:
+        # ভিডিও পোস্ট সম্পূর্ণ বাদ
+        if item.get("video") or item.get("postType") == "video":
+            continue
+        media = item.get("media", [])
+        if any(isinstance(m, dict) and m.get("type") == "video" for m in media):
+            continue
+
         text = item.get("text") or item.get("postText") or item.get("caption") or ""
         
-        # ছবির লিংক যাচাই
+        # পিওর অর্ডার করার পোস্ট বাদ
+        is_promo = any(kw in text for kw in PROMO_KEYWORDS)
+        if is_promo and len(text.strip()) < 100 and not item.get("images"):
+            continue
+
+        post_date = extract_post_date(item, current_year)
+        
         images = []
         if isinstance(item.get("images"), list):
             images.extend([img if isinstance(img, str) else img.get("url", "") for img in item["images"]])
-        if isinstance(item.get("media"), list):
-            images.extend([m.get("url", "") for m in item["media"] if isinstance(m, dict) and m.get("type") == "image"])
+        if isinstance(media, list):
+            images.extend([m.get("url", "") for m in media if isinstance(m, dict) and m.get("type") == "image"])
             
-        if post_date and (start_dt <= post_date <= end_dt):
-            if text or images:
-                posts_data.append({"text": text, "images": [url for url in images if url]})
+        valid_images = [u for u in images if u]
 
-    print(f"📊 মোট স্ক্র্যাপকৃত পোস্ট: {scraped_count} টি")
-    print(f"✅ নির্বাচিত তারিখের পোস্ট পাওয়া গেছে: {len(posts_data)} টি")
+        if post_date and (text or valid_images):
+            posts_data.append({"date": post_date, "text": text, "images": valid_images})
+
     return posts_data
 
-def process_with_gemini(posts_data, existing_questions):
-    prompt = f"""
-তুমি একজন সাধারণ জ্ঞান এবং পরীক্ষা বিশেষজ্ঞ। নিচে কিছু ফেসবুক পোস্ট ও ছবির বিবরণ দেওয়া হলো।
-এখান থেকে তথ্যবহুল সাধারণ জ্ঞান (GK) MCQ তৈরি করো। কোন প্রশ্ন বাদ দেবে না।
+def process_with_gemini(posts, existing_questions):
+    prompt_text = f"""
+তুমি একজন সাধারণ জ্ঞান এবং পরীক্ষা বিশেষজ্ঞ। নিচে কিছু ফেসবুক পোস্টের ক্যাপশন এবং ছবি দেওয়া হয়েছে।
 
-কঠোরভাবে নিচের ফরম্যাট অনুসরণ করো:
+কঠোর ফিল্টারিং নির্দেশাবলী:
+১. ছবি থেকে পড়া (OCR): অধিকাংশ সাধারণ জ্ঞান ছবির ভেতরের টেক্সটে আছে। ছবির ভেতরের লেখা মনোযোগ দিয়ে পড়ে তথ্যবহুল MCQ তৈরি করো।
+২. বইয়ের বিজ্ঞাপন বর্জন: যদি কোনো ছবি শুধুই বইয়ের কভার, বইয়ের প্রচার বা "অর্ডার করুন" টাইপের বিজ্ঞাপন হয়—সেটি সম্পূর্ণ বাদ (Skip) দেবে। কিন্তু ছবিতে সাধারণ জ্ঞানের কার্ড/প্রশ্ন থাকলে অবশ্যই সেখান থেকে MCQ বানাবে।
+৩. খাঁটি সাধারণ জ্ঞান (GK): কেবল বাংলাদেশ ও আন্তর্জাতিক বিষয়াবলি, ইতিহাস, বিজ্ঞান, সাম্প্রতিক তথ্য থেকেই প্রশ্ন করবে। অবান্তর প্রচারমূলক কথা সম্পূর্ণ ফেলে দেবে।
+৪. কোনো তথ্য ডুপ্লিকেট করবে না।
+
+কঠোর ফরম্যাট:
 **Question**
 option1|option2|option3|option4|correctIndex|describe
 
 নিয়মাবলী:
-- 0 = প্রথম অপশন, 1 = দ্বিতীয় অপশন, 2 = তৃতীয় অপশন, 3 = চতুর্থ অপশন।
-- সঠিক উত্তরের অবস্থান (0, 1, 2, 3) সম্পূর্ণ সুষম ও এলোমেলো (randomly distributed) অবস্থানে বিন্যস্ত হতে হবে।
+- 0 = ১ম অপশন, 1 = ২য় অপশন, 2 = ৩য় অপশন, 3 = ৪র্থ অপশন।
+- সঠিক উত্তরের অবস্থান (0, 1, 2, 3) সুষম ও এলোমেলো (Randomly distributed) হতে হবে।
 - এক প্রশ্নের পর অন্য প্রশ্ন শুরুর মাঝখানে কোন ব্ল্যাংকলাইন (Blank line) থাকবে না।
 - ডাবল বা ডুপ্লিকেট প্রশ্ন বাদ দেবে।
-- শুধুমাত্র কোড ব্লকের মধ্যে টেক্সট আকারে আউটপুট দাও।
+- শুধুমাত্র কোড ব্লকের ভেতর উত্তর দাও।
 
-পূর্বে উপস্থিত কিছু প্রশ্ন (এগুলো বাদ দেবে):
+পূর্বে উপস্থিত প্রশ্ন (এগুলো বাদ দেবে):
 {', '.join(list(existing_questions)[-30:]) if existing_questions else 'কোনো পূর্ববর্তী প্রশ্ন নেই'}
-
-তথ্যসমূহ:
 """
-    for idx, p in enumerate(posts_data):
-        prompt += f"\nপোস্ট {idx+1}: {p['text']}\nছবি: {', '.join(p['images'])}\n"
+
+    parts = [{"text": prompt_text}]
+
+    for idx, p in enumerate(posts):
+        parts.append({"text": f"\n\n--- [পোস্ট {idx+1}] ---\nক্যাপশন: {p['text']}"})
+        for img_url in p["images"][:3]: # সর্বোচ্চ ৩টি ছবি
+            img_part = download_image_as_base64(img_url)
+            if img_part:
+                parts.append(img_part)
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
-    response = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]})
-    
+    response = requests.post(url, json={"contents": [{"parts": parts}]})
     res_data = response.json()
     if "candidates" in res_data and res_data["candidates"]:
         return res_data["candidates"][0]["content"]["parts"][0]["text"]
@@ -149,7 +223,6 @@ def append_mcqs_to_file(year, month_name, mcq_text):
     clean_lines = [line.strip() for line in raw_lines if line.strip()]
     
     if not clean_lines:
-        print("⚠️ নতুন যোগ করার মতো কোনো MCQ পাওয়া যায়নি।")
         return False
         
     existing_content = ""
@@ -158,7 +231,6 @@ def append_mcqs_to_file(year, month_name, mcq_text):
             existing_content = f.read().strip()
             
     with open(file_path, "a", encoding="utf-8") as f:
-        # আগের কনটেন্ট থাকলে এবং শেষে নিউলাইন না থাকলে নতুন লাইন দেওয়া
         if existing_content:
             f.write("\n")
         f.write("\n".join(clean_lines) + "\n")
@@ -183,25 +255,28 @@ if __name__ == "__main__":
         print("ফেচ করার মতো কোনো পেন্ডিং স্লট নেই।")
         exit(0)
         
+    earliest_date = min(s["start"] for s in due_slots)
+    all_scraped_posts = fetch_all_recent_posts(earliest_date)
+    
     for slot in due_slots:
         print(f"\n==========================================")
-        print(f"প্রসেসিং শুরু: {slot['id']}")
+        print(f"প্রসেসিং শুরু: {slot['id']} ({slot['start']} থেকে {slot['end']})")
         print(f"==========================================")
         
-        existing_questions = get_existing_questions(year, month_name)
-        posts = fetch_facebook_posts(slot["start"], slot["end"])
+        matching_posts = [p for p in all_scraped_posts if slot["start"] <= p["date"] <= slot["end"]]
+        print(f"✅ এই স্লটের জন্য নির্বাচিত পোস্ট: {len(matching_posts)} টি")
         
-        if posts:
-            print("Gemini দিয়ে MCQ তৈরি করা হচ্ছে...")
-            mcq_content = process_with_gemini(posts, existing_questions)
+        if matching_posts:
+            existing_questions = get_existing_questions(year, month_name)
+            print("Gemini Vision দিয়ে ছবি ও টেক্সট প্রসেস করা হচ্ছে...")
+            mcq_content = process_with_gemini(matching_posts, existing_questions)
             success = append_mcqs_to_file(year, month_name, mcq_content)
             
-            # শুধুমাত্র ফাইলে সফলভাবে লেখা হলে ট্র্যাকার আপডেট হবে
             if success:
                 tracker[slot["id"]] = datetime.datetime.now().isoformat()
                 save_tracker(tracker)
-                print(f"✅ {slot['id']} স্লটের ট্র্যাকার আপডেট সম্পন্ন!")
+                print(f"✅ {slot['id']} স্লট সফলভাবে সম্পন্ন হয়েছে!")
         else:
-            print(f"⚠️ {slot['id']} এর জন্য কোনো পোস্ট পাওয়া যায়নি। ট্র্যাকার আপডেট করা হলো না যাতে পরের বার আবার চেষ্টা করতে পারে।")
-            
-    print("\nসব কাজ সফলভাবে শেষ হয়েছে!")
+            print(f"⚠️ {slot['id']} স্লটের জন্য পোস্ট পাওয়া যায়নি।")
+
+    print("\nসব প্রসেস সম্পন্ন হয়েছে!")
