@@ -20,7 +20,8 @@ APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FB_PAGE_URL = os.getenv("FB_PAGE_URL")
 
-CANDIDATE_MODELS = ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash"]
+# আপনার উল্লেখিত বর্তমানে কার্যকর লেটেস্ট মডেলসমূহ
+CANDIDATE_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest"]
 
 TRACKER_FILE = "tracker.json"
 ARCHIVE_DIR = "scraped_archives"
@@ -37,7 +38,7 @@ MONTHS_MAP = {
 PROMO_KEYWORDS = [
     "অর্ডার করুন", "বইটি অর্ডার", "অর্ডার করতে", "কুরিয়ার", "কুরিয়ার", 
     "ডেলিভারি চার্জ", "ক্যাশ অন ডেলিভারি", "বইটির মূল্য", "হোয়াটসঅ্যাপ", 
-    "whatsapp", "বইটি সংগ্রহ করুন", "বইটি কিনতে", "ইনবক্সে মেসেজ দিন"
+    "whatsapp", "বইটি সংগ্রহ করুন", "বইটি কিনতে", "ইনবক্সে মেসেজ দিন", "প্লিজ"
 ]
 
 def load_tracker():
@@ -114,7 +115,7 @@ def extract_post_date(item, current_year):
 
 def download_and_prepare_image(url):
     try:
-        resp = requests.get(url, timeout=12)
+        resp = requests.get(url, timeout=10)
         if resp.status_code == 200:
             content = resp.content
             if len(content) < 1.5 * 1024 * 1024 or Image is None:
@@ -128,12 +129,12 @@ def download_and_prepare_image(url):
             img = Image.open(io.BytesIO(content))
             if img.mode != 'RGB':
                 img = img.convert('RGB')
-            if img.width > 1200:
-                ratio = 1200.0 / img.width
-                img = img.resize((1200, int(img.height * ratio)), Image.Resampling.LANCZOS)
+            if img.width > 1000:
+                ratio = 1000.0 / img.width
+                img = img.resize((1000, int(img.height * ratio)), Image.Resampling.LANCZOS)
             
             output = io.BytesIO()
-            img.save(output, format='JPEG', quality=90)
+            img.save(output, format='JPEG', quality=85)
             return {
                 "inline_data": {
                     "mime_type": "image/jpeg",
@@ -145,25 +146,22 @@ def download_and_prepare_image(url):
     return None
 
 def save_scraped_posts_to_zip(scraped_items, year, month_name):
-    """স্ক্র্যাপকৃত সমস্ত র' পোস্টের ডেটা একটি জিপ ফাইলে সংরক্ষণ করা"""
     zip_path = os.path.join(ARCHIVE_DIR, f"scraped_posts_{year}_{month_name}.zip")
     json_filename = f"raw_posts_{year}_{month_name}.json"
     
-    # সিরিয়ালাইজ যোগ্য আকারে তৈরি
     clean_data = []
     for item in scraped_items:
         clean_data.append({
-            "text": item.get("text") or item.get("postText") or "",
+            "text": item.get("text") or "",
             "date": str(item.get("date", "")),
             "images": item.get("images", [])
         })
         
     json_str = json.dumps(clean_data, ensure_ascii=False, indent=2)
-    
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
         zipf.writestr(json_filename, json_str)
         
-    print(f"📦 স্ক্র্যাপকৃত পোস্টের ZIP ফাইল সফলভাবে প্রস্তুত: {zip_path}")
+    print(f"📦 স্ক্র্যাপকৃত পোস্টের ZIP ফাইল প্রস্তুত: {zip_path}")
 
 def fetch_all_recent_posts(earliest_date, year, month_name):
     print(f"\n🔍 পেজ স্ক্র্যাপ শুরু: {FB_PAGE_URL}")
@@ -172,7 +170,7 @@ def fetch_all_recent_posts(earliest_date, year, month_name):
     client = ApifyClient(APIFY_TOKEN)
     run_input = {
         "startUrls": [{"url": FB_PAGE_URL}],
-        "resultsLimit": 180,
+        "resultsLimit": 250, # বাড়িয়ে ২৫০ করা হয়েছে যাতে ৮ ডিসেম্বরে পৌঁছাতে পারে
         "onlyPostsNewerThan": str(earliest_date)
     }
     
@@ -214,32 +212,19 @@ def fetch_all_recent_posts(earliest_date, year, month_name):
         if post_date and (text or valid_images):
             posts_data.append({"date": post_date, "text": text, "images": valid_images})
 
-    # র' পোস্টের ডেটা জিপ ফাইলে সেভ করা
     if posts_data:
         save_scraped_posts_to_zip(posts_data, year, month_name)
 
     return posts_data
 
-def call_gemini_patiently(parts):
-    """
-    ধৈর্যশীল ও নাছোড়বান্দা রিট্রাই: ৫০৩ আসলে ১০ থেকে ৫০ সেকেন্ড পর্যন্ত অপেক্ষা করবে
-    এবং ৩টি মডেল মিলিয়ে ১৫ বার চেষ্টা করবে যতক্ষণ না সম্পন্ন হয়।
-    """
+def call_gemini_smart(parts):
     for model_name in CANDIDATE_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         
-        # প্রতিটি মডেলের জন্য ৫ বার পর্যন্ত রিট্রাই
-        for attempt in range(1, 6):
+        for attempt in range(1, 4):
             try:
-                response = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=90)
+                response = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=45)
                 
-                # যদি ৫০৩ (High Demand) বা ৪২৯ (Rate Limit) আসে
-                if response.status_code in [503, 429]:
-                    wait_sec = attempt * 10  # ১০, ২০, ৩০, ৪০, ৫০ সেকেন্ড
-                    print(f"    ⏳ সার্ভার ব্যস্ত (Error {response.status_code})। {wait_sec} সেকেন্ড বিশ্রাম নিয়ে পুনরায় চেষ্টা করা হচ্ছে ({model_name})...")
-                    time.sleep(wait_sec)
-                    continue
-
                 if response.status_code == 200:
                     res_data = response.json()
                     if "candidates" in res_data and res_data["candidates"]:
@@ -247,26 +232,27 @@ def call_gemini_patiently(parts):
                         if "content" in cand and "parts" in cand["content"]:
                             return cand["content"]["parts"][0].get("text", "")
                     return ""
+                
+                # 429 আসলে ২৫ সেকেন্ড বিরতি
+                if response.status_code in [429, 503]:
+                    print(f"    ⏳ রেট লিমিট বা ব্যস্ততা ({response.status_code})। ২৫ সেকেন্ড বিরতি দেওয়া হচ্ছে ({model_name})...")
+                    time.sleep(25)
+                    continue
                 else:
-                    print(f"    ⚠️ Model {model_name} Error [{response.status_code}]")
-                    break # পরবর্তী মডেলে সুইচ করা
-            except requests.exceptions.Timeout:
-                print(f"    ⏳ টাইমআউট! ১৫ সেকেন্ড অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...")
-                time.sleep(15)
+                    break # অন্য কোনো এরর হলে পরের মডেলে যাবে
             except Exception as e:
-                print(f"    ❌ রিকোয়েস্ট সমস্যা: {e}")
                 time.sleep(5)
                 
     return ""
 
 def process_single_batch(batch_posts, existing_questions):
     prompt_text = f"""
-তুমি একজন সাধারণ জ্ঞান এবং পরীক্ষা বিশেষজ্ঞ। নিচে কিছু ফেসবুক পোস্টের ক্যাপশন এবং ছবি দেওয়া হলো।
+তুমি একজন সাধারণ জ্ঞান এবং পরীক্ষা বিশেষজ্ঞ। নিচে কিছু ফেসবুক পোস্টের ক্যাপশন এবং প্রয়োজনীয় ছবি দেওয়া হলো।
 
 কঠোর ফিল্টারিং নির্দেশাবলী:
-১. ছবি থেকে পড়া (OCR): ছবির ভেতরের টেক্সট মনোযোগ দিয়ে পড়ে তথ্যবহুল MCQ তৈরি করো।
-২. বইয়ের বিজ্ঞাপন বর্জন: যদি কোনো ছবি শুধুই বইয়ের কভার, বইয়ের প্রচার বা "অর্ডার করুন" টাইপের বিজ্ঞাপন হয়—সেটি সম্পূর্ণ বাদ (Skip) দেবে। কিন্তু ছবিতে সাধারণ জ্ঞানের কার্ড/তথ্য/প্রশ্ন থাকলে অবশ্যই সেখান থেকে MCQ বানাবে।
-৩. খাঁটি সাধারণ জ্ঞান (GK): কেবল বাংলাদেশ ও আন্তর্জাতিক বিষয়াবলি, ইতিহাস, বিজ্ঞান, সাম্প্রতিক তথ্য থেকেই প্রশ্ন করবে। অবান্তর প্রচারমূলক কথা সম্পূর্ণ ফেলে দেবে।
+১. ছবির লেখা পড়া: যদি কোনো পোস্টে শুধু ছবি থাকে, তবে ছবির ভেতরের লেখা পড়ে তথ্যবহুল MCQ তৈরি করো।
+২. বই বিক্রির বিজ্ঞাপন বর্জন: বইয়ের প্রচ্ছদ বা অর্ডার করার প্রচার সম্পূর্ণ বাদ (Skip) দেবে।
+৩. খাঁটি সাধারণ জ্ঞান (GK): কেবল বাংলাদেশ ও আন্তর্জাতিক বিষয়াবলি, ইতিহাস, বিজ্ঞান, সাম্প্রতিক তথ্য থেকেই প্রশ্ন করবে।
 ৪. কোনো তথ্য ডুপ্লিকেট করবে না।
 
 কঠোর ফরম্যাট:
@@ -275,7 +261,7 @@ option1|option2|option3|option4|correctIndex|describe
 
 নিয়মাবলী:
 - 0 = ১ম অপশন, 1 = ২য় অপশন, 2 = ৩য় অপশন, 3 = ৪র্থ অপশন।
-- সঠিক উত্তরের অবস্থান (0, 1, 2, 3) সম্পূর্ণ সুষম ও এলোমেলো (Randomly distributed) অবস্থানে বিন্যস্ত হতে হবে।
+- সঠিক উত্তরের অবস্থান (0, 1, 2, 3) সম্পূর্ণ সুষম ও এলোমেলো (Randomly distributed) হতে হবে।
 - এক প্রশ্নের পর অন্য প্রশ্ন শুরুর মাঝখানে কোন ব্ল্যাংকলাইন (Blank line) থাকবে না।
 - ডাবল বা ডুপ্লিকেট প্রশ্ন বাদ দেবে।
 - শুধুমাত্র কোড ব্লকের ভেতর উত্তর দাও।
@@ -286,24 +272,25 @@ option1|option2|option3|option4|correctIndex|describe
     parts = [{"text": prompt_text}]
 
     for idx, p in enumerate(batch_posts):
-        parts.append({"text": f"\n\n--- [পোস্ট {idx+1}] ---\nক্যাপশন: {p['text']}"})
-        for img_url in p["images"][:2]:
-            img_part = download_and_prepare_image(img_url)
+        text_content = p['text'].strip()
+        parts.append({"text": f"\n\n--- [পোস্ট {idx+1}] ---\nক্যাপশন: {text_content}"})
+        
+        # স্মার্ট রুল: যদি টেক্সট ৫০ অক্ষরের কম থাকে এবং ছবি থাকে, কেবল তখনই ছবিটি পাঠানো হবে
+        if len(text_content) < 50 and p["images"]:
+            img_part = download_and_prepare_image(p["images"][0])
             if img_part:
                 parts.append(img_part)
 
-    return call_gemini_patiently(parts)
+    return call_gemini_smart(parts)
 
 def process_with_gemini(posts, existing_questions):
-    batch_size = 3  # আরও ছোট ও হালকা ব্যাচ যাতে সহজে ৫০৩ না আসে
+    batch_size = 7  # ৭টি করে পোস্ট যাওয়ায় মোট ব্যাচ হবে মাত্র ৭-৮টি!
     all_results = []
     total_posts = len(posts)
     total_batches = (total_posts + batch_size - 1) // batch_size
-    failed_batches = []
     
-    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি ব্যাচে ভাগ করে Gemini-তে পাঠানো হচ্ছে...")
+    print(f"📦 মোট {total_posts}টি পোস্ট {total_batches}টি দ্রুতগতির ব্যাচে পাঠানো হচ্ছে...")
     
-    # প্রথম পর্ব: সব ব্যাচ চালানো
     for i in range(0, total_posts, batch_size):
         batch = posts[i:i + batch_size]
         batch_num = (i // batch_size) + 1
@@ -311,22 +298,9 @@ def process_with_gemini(posts, existing_questions):
         res = process_single_batch(batch, existing_questions)
         if res:
             all_results.append(res)
-        else:
-            failed_batches.append(batch)
             
-        # প্রতি ব্যাচের মাঝে ৬ সেকেন্ডের বড় বিরতি
-        time.sleep(6)
-        
-    # দ্বিতীয় পর্ব: যদি কোনো ব্যাচ ফেইল করে থাকে, ৩০ সেকেন্ড বিশ্রাম নিয়ে সেগুলোকে উদ্ধার করা
-    if failed_batches:
-        print(f"\n🔄 কিছু ব্যাচ মিস হয়েছিল। ৩০ সেকেন্ড বিশ্রাম নিয়ে আবার চেষ্টা করা হচ্ছে ({len(failed_batches)}টি ব্যাচ)...")
-        time.sleep(30)
-        for idx, f_batch in enumerate(failed_batches):
-            print(f"  🔁 রিকভারি ব্যাচ {idx+1}/{len(failed_batches)} চালানো হচ্ছে...")
-            res = process_single_batch(f_batch, existing_questions)
-            if res:
-                all_results.append(res)
-            time.sleep(6)
+        # প্রতি ব্যাচের মাঝে ৫ সেকেন্ড বিরতি (15 RPM এর নিরাপদ সীমার মধ্যে)
+        time.sleep(5)
             
     return "\n".join(all_results)
 
