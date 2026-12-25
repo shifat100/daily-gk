@@ -10,8 +10,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FB_PAGE_URL = os.getenv("FB_PAGE_URL")
 
 TRACKER_FILE = "tracker.json"
-MONTH_NAMES = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", 
-               "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", 
+               "jul", "aug", "sep", "oct", "nov", "dec"]
 
 def load_tracker():
     if os.path.exists(TRACKER_FILE):
